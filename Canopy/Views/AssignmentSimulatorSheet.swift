@@ -21,6 +21,23 @@ struct AssignmentSimulatorSheet: View {
                            percent: percent, officialGrade: cls.gradePercent)
     }
 
+    /// Chance of each letter — only when this is itself a quiz/test, and only from the OTHER graded quizzes and tests.
+    private var testScores: [Double] { GradeOutlook.quizTestScores(homework, excluding: assignment.id) }
+    private var isTest: Bool { GradeOutlook.isQuizOrTest(assignment.category) }
+    private var outlook: GradeOutlook.Result? {
+        GradeOutlook.build(
+            gradeAt: { score in
+                predictGradeChange(assignments: homework, weights: weights, assignmentId: assignment.id,
+                                   percent: score, officialGrade: cls.gradePercent).newGrade
+            },
+            model: isTest ? GradeOutlook.fitScoreModel(testScores) : nil,
+            fallbackCenter: currentPct ?? cls.gradePercent ?? 85)
+    }
+    /// An assignment whose category isn't in the weight table can't move a weighted grade.
+    private var countsTowardGrade: Bool {
+        weights.isEmpty || categoryIsWeighted(assignment.category, weights: weights)
+    }
+
     private var delta: Double? {
         guard let old = prediction.oldGrade, let new = prediction.newGrade else { return nil }
         return new - old
@@ -39,7 +56,7 @@ struct AssignmentSimulatorSheet: View {
 
     private var methodNote: String {
         if prediction.method == .weighted {
-            return "Estimated using your class's grade categories and weights (\(GradesDisplay.weightsText(weights, separator: ", "))). \"Grade now\" is your PowerSchool grade."
+            return "Estimated from your class's grade categories and weights (\(GradesDisplay.weightsText(weights, separator: ", "))), counting points earned ÷ points possible within each category. \"Grade now\" is your PowerSchool grade."
         }
         return "This class doesn't use category weights, so it's graded on total points — a 100-point test moves your grade more than a 5-point worksheet. This is an estimate of that calculation; 'Grade now' is your PowerSchool grade."
     }
@@ -90,6 +107,28 @@ struct AssignmentSimulatorSheet: View {
                             deltaChip(d).frame(maxWidth: .infinity)
                         }
 
+                        if let o = outlook {
+                            VStack(alignment: .leading, spacing: 6) {
+                                SectionLabel(text: "Class grade outlook")
+                                GradeOutlookChart(
+                                    outlook: o, what: "assignment", marker: percent, sampleCount: testScores.count,
+                                    noProbabilityReason: isTest ? nil : "No probability shown: it is calculated from your graded quizzes and tests, and this assignment is not a quiz or test.")
+                            }
+                        }
+
+                        if !countsTowardGrade {
+                            GradeInfoBox {
+                                Text("This assignment's category\(assignment.category.map { " (“\($0)”)" } ?? "") isn't in \(cls.name)'s grade weights, so it can't change the weighted grade here. Edit the weights in the class editor if that's wrong.")
+                                    .font(.caption)
+                            }
+                        }
+                        if let gap = prediction.modelGap, abs(gap) > 1.5 {
+                            GradeInfoBox {
+                                Text("Our own calculation is \(String(format: "%.1f", abs(gap))) points \(gap > 0 ? "above" : "below") PowerSchool's grade for this class (the teacher may weight items in ways PowerSchool doesn't show), so treat the predicted change as approximate.")
+                                    .font(.caption)
+                            }
+                        }
+
                         GradeInfoBox { Text(methodNote).font(.caption) }
                     }
                     .padding(16)
@@ -124,7 +163,7 @@ struct AssignmentSimulatorSheet: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                     .contentTransition(.numericText())
-                Text(GradesUtil.letterFromPercent(v))
+                Text(GradeOutlook.baseLetter(v))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(color)
             } else {

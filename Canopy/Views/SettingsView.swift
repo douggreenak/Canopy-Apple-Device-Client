@@ -32,7 +32,7 @@ struct SettingsView: View {
     @State private var schoolPrefilled = false
 
     enum SettingsRoute: Hashable {
-        case powerschool, otherSchools, calendar, apiAccess, bellSchedule, timezone, classes, exams, disruptions
+        case powerschool, otherSchools, calendar, apiAccess, backup, bellSchedule, timezone, classes, exams, disruptions
     }
 
     /// The scheme actually rendering, so accent swatches preview the right calibration.
@@ -69,6 +69,7 @@ struct SettingsView: View {
                 case .otherSchools: OtherSchoolsView()
                 case .calendar:     CalendarExportView()
                 case .apiAccess:    ApiAccessView()
+                case .backup:       BackupView()
                 case .bellSchedule: BellScheduleSettingsView()
                 case .timezone:     TimezonePickerView(selection: timezoneBinding)
                 case .classes:      ManageClassesView()
@@ -343,6 +344,9 @@ struct SettingsView: View {
             }
             NavigationLink(value: SettingsRoute.disruptions) {
                 Label("Schedule Disruptions (\(store.disruptions.count))", systemImage: "calendar.badge.exclamationmark")
+            }
+            NavigationLink(value: SettingsRoute.backup) {
+                Label("Backup & Restore", systemImage: "externaldrive")
             }
         }
     }

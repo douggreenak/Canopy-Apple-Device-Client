@@ -6,16 +6,24 @@ struct FinalGradeSheet: View {
     @Environment(\.dismiss) private var dismiss
     let currentGrade: Double?
     var className: String? = nil
+    /// This class's assignments — the graded quizzes and tests among them are what the probability is based on.
+    var homework: [Homework] = []
 
     @State private var finalWeight = "20"
 
     private struct Target: Identifiable { let label: String; let min: Double; var id: String { label } }
+    // Whole letters only: an A- is just an A (A+/A/A- all merge, likewise B, C, D).
     private let targets: [Target] = [
-        .init(label: "A",  min: 93), .init(label: "A-", min: 90),
-        .init(label: "B+", min: 87), .init(label: "B",  min: 83), .init(label: "B-", min: 80),
-        .init(label: "C+", min: 77), .init(label: "C",  min: 73), .init(label: "C-", min: 70),
-        .init(label: "D",  min: 60),
+        .init(label: "A", min: 90), .init(label: "B", min: 80), .init(label: "C", min: 70), .init(label: "D", min: 60),
     ]
+
+    private var testScores: [Double] { GradeOutlook.quizTestScores(homework) }
+
+    private func outlook(current: Double, weight w: Double) -> GradeOutlook.Result? {
+        let f = w / 100
+        return GradeOutlook.build(gradeAt: { (1 - f) * current + f * $0 },
+                                  model: GradeOutlook.fitScoreModel(testScores), fallbackCenter: current)
+    }
 
     /// Decimal weights allowed (web `parseFloat`), valid in (0, 100].
     private var weight: Double? {
@@ -62,6 +70,15 @@ struct FinalGradeSheet: View {
                     Section {
                         Label("No current grade recorded for this class.", systemImage: "info.circle")
                             .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+
+                if let w = weight, let current = currentGrade, let o = outlook(current: current, weight: w) {
+                    Section {
+                        GradeOutlookChart(outlook: o, what: "final exam", sampleCount: testScores.count)
+                            .padding(.vertical, 4)
+                    } header: {
+                        Text("Final Grade Outlook")
                     }
                 }
 

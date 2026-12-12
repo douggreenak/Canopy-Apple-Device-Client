@@ -18,7 +18,12 @@ struct ClassDetailSheet: View {
     /// older call sites and ignored.
     init(cls: SchoolClass, assignments: [Homework]? = nil, allHomework: [Homework]? = nil) {
         self.cls = cls
+        _sandbox = State(initialValue: GradeSandboxModel(classId: cls.id))
     }
+
+    /// "Grade Sandbox": pretend scores layered over the real ones (persisted per class).
+    @State private var sandbox: GradeSandboxModel
+    @State private var confirmReset = false
 
     @State private var showWhatIf = false
     @State private var showFinalGrade = false
@@ -57,9 +62,18 @@ struct ClassDetailSheet: View {
     private var manualHomework: [Homework] {
         store.homework.filter { $0.classId == cls.id && $0.source != "powerschool" }.sorted { $0.dueDate < $1.dueDate }
     }
+    /// Real assignments, or with pretend scores applied while the sandbox is on.
+    private var shownHomework: [Homework] {
+        sandbox.isOn ? applyOverrides(classHomework, sandbox.overrides) : classHomework
+    }
+    /// Pretend class grade (anchored on PowerSchool's, same model before and after).
+    private var pretendGrade: Double? {
+        guard sandbox.isOn else { return nil }
+        return projectGrade(assignments: classHomework, updated: shownHomework, weights: weights, officialGrade: live.gradePercent).newGrade
+    }
     private var weights: [String: Double] { live.categoryWeights ?? [:] }
     private var hasWeights: Bool { !weights.isEmpty }
-    private var stats: StatusCounts { GradesUtil.counts(classHomework) }
+    private var stats: StatusCounts { GradesUtil.counts(shownHomework) }
     private var color: Color { GradesDisplay.classColor(live) }
     private var velocity: Double? {
         classHistory.isEmpty ? store.gradeVelocity(for: cls.id) : GradesDisplay.velocity(from: classHistory)
@@ -161,6 +175,7 @@ struct ClassDetailSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         actionRow
+                        if sandbox.isOn { sandboxBanner }
                         weightsCaption
                         headerCard
                         statStrip
@@ -182,11 +197,11 @@ struct ClassDetailSheet: View {
                 }
             }
             .sheet(isPresented: $showWhatIf) {
-                WhatIfSheet(cls: live, assignments: classHomework)
+                WhatIfSheet(cls: live, assignments: shownHomework)
                     .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showFinalGrade) {
-                FinalGradeSheet(currentGrade: live.gradePercent, className: live.name)
+                FinalGradeSheet(currentGrade: pretendGrade ?? live.gradePercent, className: live.name, homework: shownHomework)
                     .presentationDetents([.medium, .large])
             }
             .sheet(item: $simAssignment) { hw in
@@ -197,7 +212,19 @@ struct ClassDetailSheet: View {
                 SyncReminderSheet(onSync: syncNow)
             }
             .toast($toast)
-            .task { await loadDetail() }
+            .alert("Load your previous pretend grades?", isPresented: Binding(get: { sandbox.asking }, set: { if !$0 { sandbox.asking = false } })) {
+                Button("Use real grades") { Task { await sandbox.start(loadPrevious: false) } }
+                    .keyboardShortcut(.defaultAction)
+                Button("Load previous") { Task { await sandbox.start(loadPrevious: true) } }
+                Button("Cancel", role: .cancel) { sandbox.asking = false }
+            } message: {
+                Text("You have saved pretend grades for this class. Starting from the real grades replaces them.")
+            }
+            .alert("Reset all pretend grades?", isPresented: $confirmReset) {
+                Button("Reset changes", role: .destructive) { Task { await sandbox.reset() } }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Every assignment goes back to its real score.") }
+            .task { await loadDetail(); await sandbox.loadSaved() }
             .onAppear {
                 PowerSchoolSyncStore.shared.subscribe()
                 resumeIfRunning()
@@ -215,6 +242,18 @@ struct ClassDetailSheet: View {
             }
             Button { showFinalGrade = true } label: {
                 Label("Final Calc", systemImage: "checklist")
+            }
+            Button {
+                if sandbox.isOn { sandbox.turnOff() } else { sandbox.requestOn() }
+            } label: {
+                Label(sandbox.isOn ? "Sandbox on" : "Grade Sandbox", systemImage: "flask")
+            }
+            .tint(sandbox.isOn ? .orange : nil)
+            if sandbox.isOn {
+                Button(role: .destructive) { confirmReset = true } label: {
+                    Label("Reset changes", systemImage: "arrow.counterclockwise")
+                }
+                .disabled(sandbox.overrides.isEmpty)
             }
             Button {
                 if store.setupStatus?.hasPowerschool == true {
@@ -236,6 +275,16 @@ struct ClassDetailSheet: View {
         }
         .buttonStyle(.glass)
         .controlSize(.small)
+    }
+
+    private var sandboxBanner: some View {
+        GradeInfoBox {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Grade Sandbox is on — type a score on any assignment to see what your grade could have been. Nothing here changes your real grades.").font(.caption)
+                Text(sandbox.saveState == .saving ? "Saving…" : sandbox.saveState == .error ? "Couldn't save — will retry on your next change." : sandbox.saveState == .saved ? "Saved" : "Changes save automatically.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var weightsCaption: some View {
@@ -274,7 +323,16 @@ struct ClassDetailSheet: View {
                     }
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 2) {
-                        if let p = live.gradePercent {
+                        if let pg = pretendGrade {
+                            Text(GradesDisplay.pct1(pg))
+                                .font(.system(size: 40, weight: .semibold, design: .rounded))
+                                .monospacedDigit().foregroundStyle(.orange).lineLimit(1).minimumScaleFactor(0.6)
+                            Text("Pretend · \(GradeOutlook.baseLetter(pg))").font(.title3.weight(.medium)).foregroundStyle(.orange)
+                            if let real = live.gradePercent {
+                                Text("Real \(GradesDisplay.pct1(real)) (\(GradesDisplay.signed1(pg - real)))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else if let p = live.gradePercent {
                             Text(GradesDisplay.pct1(p))
                                 .font(.system(size: 40, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
@@ -588,8 +646,14 @@ struct ClassDetailSheet: View {
                         .padding(.bottom, 6)
                     }
                     ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, hw in
-                        AssignmentDetailRow(hw: hw)
-                            .onTapGesture { simAssignment = hw }
+                        if sandbox.isOn {
+                            SandboxRow(hw: hw, pretend: sandbox.overrides[overrideKey(hw)]) { v in
+                                sandbox.setScore(key: overrideKey(hw), percent: v)
+                            }
+                        } else {
+                            AssignmentDetailRow(hw: hw)
+                                .onTapGesture { simAssignment = hw }
+                        }
                         if idx < group.items.count - 1 { Divider().padding(.leading, 14) }
                     }
                 }
@@ -753,5 +817,53 @@ struct HomeworkDetailRow: View {
                 .padding(.trailing, 16)
         }
         .padding(.vertical, 12)
+    }
+}
+
+// MARK: - Grade Sandbox row
+
+/// An assignment with an editable pretend percent. Empty field = real score.
+struct SandboxRow: View {
+    let hw: Homework
+    let pretend: Double?
+    let onChange: (Double?) -> Void
+    @State private var draft = ""
+    @State private var seeded = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(hw.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                Text("Real: \(hw.score?.nonEmpty ?? "—")").font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            TextField("real", text: $draft)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 64)
+                .textFieldStyle(.roundedBorder)
+                .decimalPadKeyboard()
+                .onChange(of: draft) { _, v in
+                    let t = v.trimmingCharacters(in: .whitespaces)
+                    onChange(t.isEmpty ? nil : Double(t))
+                }
+            Text("%").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(pretend != nil ? Color.orange.opacity(0.08) : Color.clear)
+        .onAppear {
+            guard !seeded else { return }
+            seeded = true
+            if let p = pretend { draft = GradesDisplay.num((p * 10).rounded() / 10) }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder func decimalPadKeyboard() -> some View {
+        #if os(iOS)
+        self.keyboardType(.decimalPad)
+        #else
+        self
+        #endif
     }
 }

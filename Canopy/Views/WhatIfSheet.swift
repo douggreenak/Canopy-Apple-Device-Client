@@ -58,7 +58,7 @@ struct WhatIfSheet: View {
                             Text("Pick a category and hypothetical score — see how it would move your overall grade.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            Text("Estimated using equal weight per assignment within each category.")
+                            Text("Estimated the way PowerSchool does it: points earned ÷ points possible within each category, then the category weights.")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }

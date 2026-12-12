@@ -66,6 +66,14 @@ struct ApiTokenList: Decodable { let tokens: [ApiTokenInfo]; let max: Int }
 /// POST /api/tokens — `token` is the raw secret, returned exactly once.
 struct CreatedApiToken: Decodable { let id: String; let name: String; let scope: ApiTokenScope; let token: String }
 
+/// POST /api/backup (import) — what was restored.
+struct BackupImportResult: Decodable {
+    struct Counts: Decodable { let classes: Int; let homework: Int; let exams: Int; let tasks: Int }
+    let success: Bool
+    let counts: Counts
+    let powerschoolConnected: Bool?
+}
+
 /// GET /api/setup/health
 struct HealthStatus: Decodable { let ok: Bool; let cached: Bool?; let error: String? }
 
@@ -330,6 +338,42 @@ final class APIClient {
         var items: [URLQueryItem] = [URLQueryItem(name: "limit", value: "\(limit)")]
         if let classId { items.append(URLQueryItem(name: "classId", value: classId)) }
         return try await getList("/api/sync-log", queryItems: items)
+    }
+
+    // MARK: - Grade Sandbox (pretend grades)
+    /// Saved pretend grades for every class: { classId: { assignmentKey: percent } }.
+    func getGradeSandboxes() async throws -> [String: [String: Double]] { try await get("/api/grade-sandbox") }
+
+    /// Replaces a class's pretend grades; an empty dictionary clears them.
+    func setGradeSandbox(classId: String, overrides: [String: Double]) async throws {
+        struct Body: Encodable { let classId: String; let overrides: [String: Double] }
+        try await mutate("PUT", path: "/api/grade-sandbox", body: Body(classId: classId, overrides: overrides))
+    }
+
+    // MARK: - Backup & restore (web Settings → "Backup & Restore")
+    // Both directions re-check the account password; the server's own 401 text
+    // ("Incorrect password.") is preserved rather than mapped to "Session expired".
+
+    /// Full account dump as raw JSON bytes (unencrypted; contains no passwords).
+    func exportBackup(password: String) async throws -> Data {
+        struct Body: Encodable { let action = "export"; let password: String }
+        let req = try buildRequest(path: "/api/backup", method: "POST", body: try encoder.encode(Body(password: password)))
+        return try await run(req, preserveAuthMessage: true)
+    }
+
+    /// Erases the account's data and replaces it with `backup` (the raw bytes of a backup file).
+    func importBackup(password: String, backup: Data, powerschoolPassword: String?, skipPowerschool: Bool,
+                      schoolPasswords: [String: String]) async throws -> BackupImportResult {
+        guard let backupObject = try? JSONSerialization.jsonObject(with: backup) else {
+            throw APIError.serverError("That file is not valid JSON.")
+        }
+        var body: [String: Any] = ["action": "import", "password": password, "backup": backupObject]
+        if let pw = powerschoolPassword, !pw.isEmpty { body["powerschoolPassword"] = pw }
+        if skipPowerschool { body["skipPowerschool"] = true }
+        if !schoolPasswords.isEmpty { body["schoolPasswords"] = schoolPasswords }
+        let data = try JSONSerialization.data(withJSONObject: body)
+        let req = try buildRequest(path: "/api/backup", method: "POST", body: data)
+        return try decoder.decode(BackupImportResult.self, from: try await run(req, preserveAuthMessage: true))
     }
 
     // MARK: - Settings

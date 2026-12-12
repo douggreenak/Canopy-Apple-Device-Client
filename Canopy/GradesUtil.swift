@@ -123,7 +123,8 @@ enum GradesUtil {
             let n = txt[m].replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)
             return Double(n)
         }
-        if let n = Double(txt), n >= 0, n <= 150 { return n }
+        // A bare number ("18") is a points value with no total, NOT a percent — guessing it was
+        // out of 100 produced wrong percentages and grades.
         return nil
     }
 

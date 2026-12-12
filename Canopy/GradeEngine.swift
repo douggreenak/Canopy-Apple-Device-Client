@@ -34,30 +34,119 @@ func categoriesMatch(_ a: String, _ b: String) -> Bool {
     return short.count >= 3 && long.hasPrefix(short)
 }
 
-// MARK: - Category Average
+// MARK: - The grade model
+//
+// PowerSchool computes a class grade one of two ways:
+//   • weighted classes — each category's percent is (points earned ÷ points
+//     possible) across that category's graded items, then the category
+//     percents are combined by the weight table (categories with nothing
+//     graded yet drop out and the rest are re-normalised);
+//   • points classes (no weight table) — total points earned ÷ total possible.
+// Everything below mirrors that (and web src/lib/gradeEngine.ts), so a
+// 100-point test moves a grade far more than a 5-point worksheet. When an
+// item's points aren't known its points possible are estimated from the other
+// items; if no item has points at all, items count equally.
 
-/// Equal-weight mean of scorePercent for graded assignments in one category.
+/// Items flagged Exempt are left out of the grade entirely.
+private func isExempt(_ h: Homework) -> Bool {
+    h.flags?.range(of: "exempt", options: .caseInsensitive) != nil
+}
+
+/// The percent an assignment counts for, or nil while ungraded / exempt. A bare
+/// number with no "/total" is NOT treated as a percent (it is a points value of unknown size).
+func gradedPercent(_ h: Homework) -> Double? {
+    if isExempt(h) { return nil }
+    if let p = h.scorePercent, p.isFinite { return p }
+    return GradesUtil.parseScorePercent(h.score)
+}
+
+/// Points possible parsed from score text like "18/20" or "--/30"; nil when not shown.
+func pointsPossible(_ h: Homework) -> Double? {
+    let s = h.score ?? ""
+    guard let r = s.range(of: #"/\s*(\d+(?:\.\d+)?)"#, options: .regularExpression) else { return nil }
+    let frag = s[r].dropFirst().trimmingCharacters(in: .whitespaces)
+    guard let n = Double(frag), n > 0 else { return nil }
+    return n
+}
+
+private func median(_ xs: [Double]) -> Double {
+    let s = xs.sorted()
+    let mid = s.count / 2
+    return s.count % 2 == 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2
+}
+
+/// Points-weighted percent over a set of graded items.
+func pooledPercent(_ items: [Homework]) -> (percent: Double, estimated: Bool)? {
+    let graded: [(percent: Double, possible: Double?)] = items.compactMap { h in
+        guard let p = gradedPercent(h) else { return nil }
+        return (p, pointsPossible(h))
+    }
+    if graded.isEmpty { return nil }
+    let known = graded.compactMap(\.possible)
+    if known.isEmpty {
+        return (graded.reduce(0) { $0 + $1.percent } / Double(graded.count), false)
+    }
+    let fill = median(known)
+    var earned = 0.0, possible = 0.0
+    for g in graded {
+        let p = g.possible ?? fill
+        earned += (g.percent / 100) * p
+        possible += p
+    }
+    return (earned / possible * 100, known.count < graded.count)
+}
+
+/// Percent for one weight category (points-weighted over its graded items).
 func categoryAverage(assignments: [Homework], category: String) -> Double? {
-    let graded = assignments.filter { categoriesMatch($0.category ?? "", category) && $0.scorePercent != nil }
-    guard !graded.isEmpty else { return nil }
-    let sum = graded.compactMap(\.scorePercent).reduce(0, +)
-    return sum / Double(graded.count)
+    pooledPercent(assignments.filter { categoriesMatch($0.category ?? "", category) })?.percent
+}
+
+/// The ONE weight category an assignment belongs to: an exact (normalised) name
+/// match wins, otherwise the closest prefix match — so nothing is counted twice.
+private func bestCategory(_ category: String?, weightNames: [String]) -> String? {
+    let x = normCat(category ?? "")
+    if x.isEmpty { return nil }
+    if let exact = weightNames.first(where: { normCat($0) == x }) { return exact }
+    var best: String?
+    var bestDiff = Int.max
+    for n in weightNames where categoriesMatch(category ?? "", n) {
+        let diff = abs(normCat(n).count - x.count)
+        if diff < bestDiff { best = n; bestDiff = diff }
+    }
+    return best
+}
+
+private func weightedCalc(_ assignments: [Homework], _ weights: [String: Double]) -> (grade: Double, estimated: Bool)? {
+    let names = weights.filter { $0.value > 0 }.map(\.key).sorted()
+    var buckets: [String: [Homework]] = [:]
+    for h in assignments {
+        if let cat = bestCategory(h.category, weightNames: names) { buckets[cat, default: []].append(h) }
+    }
+    var active: [(avg: Double, weight: Double)] = []
+    var estimated = false
+    for (cat, items) in buckets {
+        if let r = pooledPercent(items) {
+            active.append((r.percent, weights[cat] ?? 0))
+            if r.estimated { estimated = true }
+        }
+    }
+    if active.isEmpty { return nil }
+    let total = active.reduce(0) { $0 + $1.weight }
+    guard total != 0 else { return nil }
+    return (active.reduce(0) { $0 + ($1.weight / total) * $1.avg }, estimated)
 }
 
 // MARK: - Overall Grade
 
 /// Weighted overall grade, renormalised over categories that have graded items.
 func overallGrade(assignments: [Homework], weights: [String: Double]) -> Double? {
-    var active: [(avg: Double, weight: Double)] = []
-    for (cat, weight) in weights {
-        if let avg = categoryAverage(assignments: assignments, category: cat) {
-            active.append((avg: avg, weight: weight))
-        }
-    }
-    guard !active.isEmpty else { return nil }
-    let totalWeight = active.reduce(0) { $0 + $1.weight }
-    guard totalWeight != 0 else { return nil }
-    return active.reduce(0) { $0 + ($1.weight / totalWeight) * $1.avg }
+    weightedCalc(assignments, weights)?.grade
+}
+
+/// Whether an assignment's category is one the weight table knows about
+/// (otherwise it can't move a weighted grade).
+func categoryIsWeighted(_ category: String?, weights: [String: Double]) -> Bool {
+    bestCategory(category, weightNames: weights.filter { $0.value > 0 }.map(\.key)) != nil
 }
 
 // MARK: - What-if Simulation
@@ -83,56 +172,70 @@ func simulateScoreChange(assignments: [Homework], weights: [String: Double], ass
 
 enum GradeMethod: String { case weighted, average }
 
-struct CalcGradeResult { var grade: Double?; var method: GradeMethod }
+struct CalcGradeResult { var grade: Double?; var method: GradeMethod; var estimated = false }
 
 func calcGrade(assignments: [Homework], weights: [String: Double]) -> CalcGradeResult {
-    if let w = overallGrade(assignments: assignments, weights: weights) {
-        return CalcGradeResult(grade: w, method: .weighted)
+    if let w = weightedCalc(assignments, weights) {
+        return CalcGradeResult(grade: w.grade, method: .weighted, estimated: w.estimated)
     }
-    let scored = assignments.filter { $0.scorePercent != nil }
-    if scored.isEmpty { return CalcGradeResult(grade: nil, method: .average) }
-    // Points possible from the score text ("15/15", "--/100").
-    let possible: [Double] = scored.map { h in
-        let s = h.score ?? ""
-        if let r = s.range(of: #"/\s*(\d+(?:\.\d+)?)"#, options: .regularExpression) {
-            let frag = s[r].dropFirst().trimmingCharacters(in: .whitespaces)
-            return Double(frag) ?? 0
-        }
-        return 0
-    }
-    if possible.allSatisfy({ $0 > 0 }) {
-        let total = possible.reduce(0, +)
-        var earned = 0.0
-        for (i, h) in scored.enumerated() { earned += ((h.scorePercent ?? 0) / 100) * possible[i] }
-        return CalcGradeResult(grade: earned / total * 100, method: .average)
-    }
-    let mean = scored.compactMap(\.scorePercent).reduce(0, +) / Double(scored.count)
-    return CalcGradeResult(grade: mean, method: .average)
+    guard let pooled = pooledPercent(assignments) else { return CalcGradeResult(grade: nil, method: .average) }
+    return CalcGradeResult(grade: pooled.percent, method: .average, estimated: pooled.estimated)
 }
 
-// MARK: - predictGradeChange
+// MARK: - Projection
 
 struct GradePrediction {
     var oldGrade: Double?
     var newGrade: Double?
     var method: GradeMethod
+    /// True when some items' points possible had to be estimated.
+    var estimated = false
+    /// Our recalculated current grade minus PowerSchool's. A big gap means the estimate is less trustworthy.
+    var modelGap: Double?
 }
 
-/// Predict the class grade if ONE assignment scored `percent`, anchored to the
-/// official PowerSchool grade when known.
+/// Projects the class grade after `updated` replaces `assignments`, anchored on
+/// PowerSchool's own grade (when known). Both states always go through the same
+/// model — a weighted grade is never compared against a points grade.
+func projectGrade(assignments: [Homework], updated: [Homework], weights: [String: Double], officialGrade: Double?) -> GradePrediction {
+    let before = calcGrade(assignments: assignments, weights: weights)
+    let after = calcGrade(assignments: updated, weights: weights)
+    let estimated = before.estimated || after.estimated
+    let comparable = before.method == after.method
+    var gap: Double?
+    if let official = officialGrade, let b = before.grade, comparable { gap = b - official }
+    if let official = officialGrade, let b = before.grade, let a = after.grade, comparable {
+        return GradePrediction(oldGrade: official, newGrade: max(0, official + (a - b)), method: after.method, estimated: estimated, modelGap: gap)
+    }
+    return GradePrediction(oldGrade: officialGrade ?? before.grade, newGrade: after.grade, method: after.method, estimated: estimated, modelGap: gap)
+}
+
+/// A copy of the assignment scored at `percent` (and no longer exempt, since a pretend score is meant to count).
+private func withPercent(_ h: Homework, _ percent: Double) -> Homework {
+    var m = h
+    m.scorePercent = percent
+    if let f = h.flags {
+        let cleaned = f.replacingOccurrences(of: "exempt", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        m.flags = cleaned.isEmpty ? nil : cleaned
+    }
+    return m
+}
+
+/// Predict the class grade if ONE assignment scored `percent`.
 func predictGradeChange(assignments: [Homework], weights: [String: Double], assignmentId: String,
                         percent: Double, officialGrade: Double?) -> GradePrediction {
-    let before = calcGrade(assignments: assignments, weights: weights)
-    let updated = assignments.map { h -> Homework in
-        guard h.id == assignmentId else { return h }
-        var m = h; m.scorePercent = percent; return m
-    }
-    let after = calcGrade(assignments: updated, weights: weights)
-    let method = after.method
-    if let official = officialGrade, let b = before.grade, let a = after.grade, before.method == after.method {
-        return GradePrediction(oldGrade: official, newGrade: max(0, official + (a - b)), method: method)
-    }
-    return GradePrediction(oldGrade: officialGrade ?? before.grade, newGrade: after.grade, method: method)
+    let updated = assignments.map { $0.id == assignmentId ? withPercent($0, percent) : $0 }
+    return projectGrade(assignments: assignments, updated: updated, weights: weights, officialGrade: officialGrade)
+}
+
+/// Key a pretend score is stored under: stable across syncs when PowerSchool gave the item an id.
+func overrideKey(_ h: Homework) -> String { h.sourceId ?? h.id }
+
+/// The assignments with pretend scores applied (key = overrideKey).
+func applyOverrides(_ assignments: [Homework], _ overrides: [String: Double]) -> [Homework] {
+    assignments.map { h in overrides[overrideKey(h)].map { withPercent(h, $0) } ?? h }
 }
 
 // MARK: - Most Impactful Assignment
@@ -170,10 +273,10 @@ func missingWorkImpact(assignments: [Homework], weights: [String: Double]) -> [(
         ($0.flags?.range(of: "missing", options: .caseInsensitive) != nil) && $0.scorePercent == nil
     }
     if missing.isEmpty { return [] }
-    let baseGrade = overallGrade(assignments: assignments, weights: weights) ?? 100
+    let baseGrade = calcGrade(assignments: assignments, weights: weights).grade ?? 100
     let results = missing.map { hw -> (homework: Homework, gradeImpactPercent: Double) in
         var withZero = hw; withZero.scorePercent = 0
-        let projected = overallGrade(assignments: assignments.filter { $0.id != hw.id } + [withZero], weights: weights) ?? baseGrade
+        let projected = calcGrade(assignments: assignments.filter { $0.id != hw.id } + [withZero], weights: weights).grade ?? baseGrade
         return (homework: hw, gradeImpactPercent: max(0, baseGrade - projected))
     }
     return results.sorted { $0.gradeImpactPercent > $1.gradeImpactPercent }
@@ -207,7 +310,7 @@ enum ExamStakes {
         let threshold = (cutoffs[idx].cutoff - g * (1 - frac)) / frac
         guard threshold > 0, threshold <= 100 else { return nil }
         let wStr = w == w.rounded() ? String(Int(w)) : String(w)
-        return "Worth \(wStr)% of your grade — score below \(Int(threshold.rounded(.up)))% and your \(GradesUtil.letterFromPercent(g)) becomes a \(drop.letter)."
+        return "Worth \(wStr)% of your grade — score below \(String(format: "%.1f", threshold))% and your \(GradesUtil.letterFromPercent(g)) becomes a \(drop.letter)."
     }
 
     static func fallbackText(weight w: Double) -> String {
