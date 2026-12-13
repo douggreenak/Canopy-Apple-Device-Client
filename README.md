@@ -38,7 +38,8 @@ Feature-for-feature parity with the web app, in a native SwiftUI shell.
 
 ## Privacy & data storage
 
-- **Session** — stored as the standard `HttpOnly` cookie by `URLSession`; the watch copy of the token is a Keychain item (`AfterFirstUnlockThisDeviceOnly`, not backed up or synced to other devices).
+- **Session** — the sign-in token is a Keychain item (`AfterFirstUnlockThisDeviceOnly`, not backed up or synced), on the iPhone, Mac and watch. The app writes no cookie file or network cache; a cookie left by an earlier version is moved into the Keychain on first launch.
+- **Database** — encryption is done by the server (see the web repo); Settings → About shows whether it is on. The apps need no key.
 - **Watch cache** — the offline snapshot of grades/homework is a file with data protection, excluded from iCloud/iTunes backups, and deleted on sign-out.
 - **API tokens** — the app never stores a token it creates: the secret exists only on the one-time reveal screen and is gone when you tap Done. Copying uses a local-only clipboard entry that expires after two minutes. Creating a token re-asks for your password.
 - **No third-party SDKs, analytics or trackers**; the apps only talk to the Canopy backend over HTTPS.

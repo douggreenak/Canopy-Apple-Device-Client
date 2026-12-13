@@ -77,7 +77,8 @@ final class AuthStore {
     // MARK: - Private
     private func clearSession() {
         user = nil
-        // Drop session cookies so the next sign-in starts clean.
+        // Forget the token (and any cookie left by an older version) so the next sign-in starts clean.
+        APIClient.shared.clearSessionToken()
         if let cookies = HTTPCookieStorage.shared.cookies {
             for c in cookies { HTTPCookieStorage.shared.deleteCookie(c) }
         }

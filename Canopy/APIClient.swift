@@ -36,6 +36,8 @@ struct SetupStatus: Decodable {
     let hasDatabase: Bool
     let hasClassroomOAuth: Bool
     let hasPowerschool: Bool
+    /// Student data is encrypted in the database. Absent from older servers.
+    let dataEncrypted: Bool?
     let powerschoolUrl: String
     let powerschoolUsername: String
 }
@@ -137,11 +139,40 @@ final class APIClient {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
+    /// Sent as `Authorization: Bearer`. Persisted only in the Keychain.
+    private(set) var sessionToken: String?
+
     private init() {
-        let config = URLSessionConfiguration.default
-        config.httpShouldSetCookies = true
-        config.httpCookieAcceptPolicy = .always
+        // Nothing about the account is written to disk: no cookie file, no cache.
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
         self.session = URLSession(configuration: config)
+        sessionToken = SessionTokenStore.load(server: baseURL)
+            ?? SessionTokenStore.migrateLegacyCookie(server: baseURL)
+    }
+
+    func clearSessionToken() {
+        sessionToken = nil
+        SessionTokenStore.delete(server: baseURL)
+    }
+
+    /// Every request goes through here so a new or cleared session is picked up.
+    private func send(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, let url = http.url,
+           let headers = http.allHeaderFields as? [String: String],
+           let cookie = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+               .first(where: { $0.name == SessionTokenStore.cookieName }) {
+            if cookie.value.isEmpty {
+                clearSessionToken()
+            } else {
+                sessionToken = cookie.value
+                SessionTokenStore.save(cookie.value, server: baseURL)
+            }
+        }
+        return (data, response)
     }
 
     // MARK: - Core
@@ -156,6 +187,7 @@ final class APIClient {
         guard let url = comps.url else { throw APIError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if let sessionToken { req.setValue("Bearer \(sessionToken)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = body
@@ -174,7 +206,7 @@ final class APIClient {
 
         let data: Data, response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await send(req)
             NetworkActivity.shared.isOffline = false
         } catch {
             if (error as? URLError)?.code == .notConnectedToInternet { NetworkActivity.shared.isOffline = true }
@@ -398,7 +430,7 @@ final class APIClient {
         let data = try encoder.encode(Body(url: url, username: username, password: password))
         let req = try buildRequest(path: "/api/powerschool", method: "POST", body: data)
         // 400 "Missing PowerSchool credentials" is a soft failure — decode it instead of throwing.
-        let (respData, response) = try await session.data(for: req)
+        let (respData, response) = try await send(req)
         if let http = response as? HTTPURLResponse, http.statusCode == 401 { throw APIError.unauthorized }
         if let kick = try? decoder.decode(SyncKickoff.self, from: respData) { return kick }
         throw APIError.serverError("Sync failed to start.")
@@ -411,7 +443,7 @@ final class APIClient {
         struct Body: Encodable { let url: String; let username: String; let password: String }
         let data = try encoder.encode(Body(url: url, username: username, password: password))
         let req = try buildRequest(path: "/api/powerschool/verify", method: "POST", body: data)
-        let (respData, response) = try await session.data(for: req)
+        let (respData, response) = try await send(req)
         if let http = response as? HTTPURLResponse, http.statusCode == 401 { throw APIError.unauthorized }
         if let v = try? decoder.decode(VerifyResult.self, from: respData) { return v }
         throw APIError.serverError("Verification failed.")

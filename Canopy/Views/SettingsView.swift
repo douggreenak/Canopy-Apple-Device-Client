@@ -355,6 +355,9 @@ struct SettingsView: View {
     private var aboutSection: some View {
         Section("About") {
             LabeledContent("App", value: "Canopy")
+            if let encrypted = store.setupStatus?.dataEncrypted {
+                LabeledContent("Database encryption", value: encrypted ? "On" : "Off")
+            }
             LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")
         }
     }

@@ -18,9 +18,6 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     private weak var auth: AuthStore?
     private var pending: Task<Void, Never>?
 
-    /// Session cookie name on the server (web `SESSION_COOKIE`).
-    private static let sessionCookie = "sp-session"
-
     private override init() { super.init() }
 
     /// Called once at launch. Activates the session and starts observing
@@ -78,7 +75,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
 
     private func payload() -> [String: Any] {
         var p: [String: Any] = ["sentAt": Date().timeIntervalSince1970]
-        guard let user = auth?.user, let token = sessionToken() else { return p }
+        guard let user = auth?.user, let token = APIClient.shared.sessionToken else { return p }
         p["auth"] = [
             "token": token,
             "userId": user.id,
@@ -90,12 +87,6 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             p["snapshot"] = data
         }
         return p
-    }
-
-    private func sessionToken() -> String? {
-        guard let url = URL(string: APIClient.shared.baseURL) else { return nil }
-        return HTTPCookieStorage.shared.cookies(for: url)?
-            .first { $0.name == Self.sessionCookie }?.value
     }
 
     // MARK: - WCSessionDelegate
